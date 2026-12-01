@@ -3,18 +3,21 @@ import it.unisa.dia.gas.jpbc.Field;
 import it.unisa.dia.gas.jpbc.Pairing;
 import it.unisa.dia.gas.jpbc.PairingParameters;
 import it.unisa.dia.gas.plaf.jpbc.pairing.PairingFactory;
-import it.unisa.dia.gas.plaf.jpbc.pairing.a.TypeACurveGenerator;
+import it.unisa.dia.gas.plaf.jpbc.pairing.a.TypeAPairing;
 
 import java.io.File;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.RandomAccessFile;
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -29,9 +32,11 @@ import java.util.TreeSet;
 import java.util.stream.Stream;
 
 public final class TWIAExperiments {
-    private static final int BLOCK_BYTES = 4096;
+    private static final int BLOCK_BYTES = 19;
+    private static final String PAIRING_PARAMS_FILE = "type-a.properties";
     private static final int DEFAULT_REPEATS = 20;
     private static final int GAMMA = 2;
+    private static final byte[] BLOCK_LABEL_DOMAIN = "TWIA/block-label".getBytes(StandardCharsets.US_ASCII);
     private static final String DEFAULT_DATA_DIR = File.separatorChar == '\\'
             ? "F:\\javaproject\\project1\\untitled\\file" : "file";
     private static final DateTimeFormatter WINDOW_FORMAT =
@@ -42,26 +47,48 @@ public final class TWIAExperiments {
     private final int repeats;
     private final boolean smoke;
     private final Pairing pairing;
+    private final MessageDigest sha256;
     private final Field<?> zr, g1;
     private final Element g, u, x, y;
     private final Random random = new Random();
 
     private byte[] windowLabel;
 
-    private TWIAExperiments(Path dataDir, Path tagDir, int repeats, boolean smoke) {
+    private TWIAExperiments(Path dataDir, Path tagDir, int repeats, boolean smoke)
+            throws NoSuchAlgorithmException {
         this.dataDir = dataDir;
         this.tagDir = tagDir;
         this.repeats = repeats;
         this.smoke = smoke;
-        PairingParameters parameters = new TypeACurveGenerator(160, 160).generate();
-        PairingFactory.getInstance().setUsePBCWhenPossible(true);
-        pairing = PairingFactory.getPairing(parameters);
+        sha256 = MessageDigest.getInstance("SHA-256");
+        String parametersPath = pairingParametersPath();
+        PairingParameters parameters = PairingFactory.getPairingParameters(parametersPath);
+        pairing = new TypeAPairing(parameters);
         zr = pairing.getZr();
         g1 = pairing.getG1();
+        BigInteger subgroupOrder = zr.getOrder();
+        int subgroupBits = subgroupOrder.bitLength();
+        if (subgroupBits <= Byte.SIZE * BLOCK_BYTES) {
+            throw new IllegalArgumentException("The subgroup order is too small for "
+                    + BLOCK_BYTES + "-byte data blocks.");
+        }
+        System.out.printf(Locale.ROOT,
+                "pairing=TypeA backend=java subgroup_order=%s subgroup_bits=%d"
+                        + " base_field_bits=%d params=%s block_bytes=%d%n",
+                subgroupOrder, subgroupBits, parameters.getBigInteger("q").bitLength(),
+                parametersPath, BLOCK_BYTES);
         g = g1.newRandomElement().getImmutable();
         u = g1.newRandomElement().getImmutable();
         x = nonzeroScalar();
         y = g.powZn(x).getImmutable();
+    }
+
+    private static String pairingParametersPath() {
+        String configuredPath = System.getProperty("twia.pairing.params");
+        if (configuredPath != null) return configuredPath;
+        if (Files.isRegularFile(Paths.get(PAIRING_PARAMS_FILE))) return PAIRING_PARAMS_FILE;
+        Path sourcePath = Paths.get("src", PAIRING_PARAMS_FILE);
+        return Files.isRegularFile(sourcePath) ? sourcePath.toString() : PAIRING_PARAMS_FILE;
     }
 
     private Element nonzeroScalar() {
@@ -85,7 +112,10 @@ public final class TWIAExperiments {
     }
 
     private Element hashToGroup(byte[] input) {
-        return g1.newElement().setFromHash(input, 0, input.length).getImmutable();
+        sha256.update(BLOCK_LABEL_DOMAIN);
+        sha256.update((byte) 0);
+        byte[] digest = sha256.digest(input);
+        return g1.newElement().setFromHash(digest, 0, digest.length).getImmutable();
     }
 
     private Element blockHash(int i, int j) {
@@ -96,9 +126,9 @@ public final class TWIAExperiments {
 
     private Element readBlock(RandomAccessFile input, int j) throws IOException {
         byte[] bytes = new byte[BLOCK_BYTES];
-        input.seek((long) j * BLOCK_BYTES);
+        input.seek((j - 1L) * BLOCK_BYTES);
         input.readFully(bytes);
-        return zr.newElementFromBytes(bytes).getImmutable();
+        return zr.newElement(new BigInteger(1, bytes)).getImmutable();
     }
 
     private static void writeTags(Path path, TreeMap<Integer, byte[]> tags) throws IOException {
@@ -152,37 +182,62 @@ public final class TWIAExperiments {
         return (int) ((long) k * activeCount / gamma);
     }
 
-    private Proof proofGen(List<Integer> active, TreeMap<Integer, Element> challenge, int gamma)
+    private static final class ProofInputs {
+        private final Element[][] blocks, tags;
+        private final Element[] coefficients;
+
+        private ProofInputs(Element[][] blocks, Element[][] tags, Element[] coefficients) {
+            this.blocks = blocks;
+            this.tags = tags;
+            this.coefficients = coefficients;
+        }
+    }
+
+    private ProofInputs prepareProofInputs(List<Integer> active, TreeMap<Integer, Element> challenge)
             throws IOException, ClassNotFoundException {
-        int fileCount = active.size();
+        int[] positions = challenge.keySet().stream().mapToInt(Integer::intValue).toArray();
+        Element[] coefficients = challenge.values().toArray(new Element[positions.length]);
+        Element[][] blocks = new Element[active.size()][positions.length];
+        Element[][] tags = new Element[active.size()][positions.length];
+        for (int p = 0; p < active.size(); p++) {
+            int i = active.get(p);
+            TreeMap<Integer, byte[]> serializedTags = readTags(tagPath(i));
+            try (RandomAccessFile input = new RandomAccessFile(dataDir.resolve(fileName(i)).toFile(), "r")) {
+                for (int l = 0; l < positions.length; l++) {
+                    int j = positions[l];
+                    byte[] encoded = serializedTags.get(j);
+                    if (encoded == null) throw new IOException("Missing tag: file " + i + ", block " + j);
+                    tags[p][l] = g1.newElementFromBytes(encoded).getImmutable();
+                    blocks[p][l] = readBlock(input, j);
+                }
+            }
+        }
+        return new ProofInputs(blocks, tags, coefficients);
+    }
+
+    private Proof proofGen(ProofInputs inputs, int gamma) {
+        int fileCount = inputs.blocks.length;
+        int challengedBlocks = inputs.coefficients.length;
         if (gamma < 1 || gamma > fileCount) throw new IllegalArgumentException("Invalid gamma");
-        if (challenge.isEmpty()) throw new IllegalArgumentException("Empty challenge");
+        if (challengedBlocks == 0) throw new IllegalArgumentException("Empty challenge");
         Proof proof = new Proof(gamma);
         for (int k = 0; k < gamma; k++) {
-            TreeMap<Integer, Element> byPosition = new TreeMap<>();
+            Element[] byPosition = new Element[challengedBlocks];
             Element mu = null;
             int start = boundary(k, fileCount, gamma);
             int end = boundary(k + 1, fileCount, gamma);
             for (int p = start; p < end; p++) {
-                int i = active.get(p);
-                TreeMap<Integer, byte[]> tags = readTags(tagPath(i));
-                try (RandomAccessFile input = new RandomAccessFile(dataDir.resolve(fileName(i)).toFile(), "r")) {
-                    for (Map.Entry<Integer, Element> entry : challenge.entrySet()) {
-                        int j = entry.getKey();
-                        byte[] encoded = tags.get(j);
-                        if (encoded == null) throw new IOException("Missing tag: file " + i + ", block " + j);
-                        Element sigma = g1.newElementFromBytes(encoded);
-                        byPosition.merge(j, sigma, Element::mul);
-                        Element block = readBlock(input, j);
-                        Element weightedBlock = block.duplicate().mul(entry.getValue());
-                        mu = mu == null ? weightedBlock : mu.add(weightedBlock);
-                    }
+                for (int l = 0; l < challengedBlocks; l++) {
+                    Element sigma = inputs.tags[p][l];
+                    byPosition[l] = p == start ? sigma.duplicate() : byPosition[l].mul(sigma);
+                    Element weightedBlock = inputs.blocks[p][l].duplicate().mul(inputs.coefficients[l]);
+                    mu = mu == null ? weightedBlock : mu.add(weightedBlock);
                 }
             }
 
             Element groupTag = null;
-            for (Map.Entry<Integer, Element> entry : challenge.entrySet()) {
-                Element term = byPosition.get(entry.getKey()).powZn(entry.getValue());
+            for (int l = 0; l < challengedBlocks; l++) {
+                Element term = byPosition[l].powZn(inputs.coefficients[l]);
                 groupTag = groupTag == null ? term : groupTag.mul(term);
             }
             proof.tags[k] = groupTag.getImmutable();
@@ -254,8 +309,9 @@ public final class TWIAExperiments {
             tagGen(n, s);
             tagNanos += System.nanoTime() - start;
             TreeMap<Integer, Element> chal = challenge(s, s);
+            ProofInputs inputs = prepareProofInputs(active, chal);
             start = System.nanoTime();
-            Proof proof = proofGen(active, chal, GAMMA);
+            Proof proof = proofGen(inputs, GAMMA);
             proofNanos += System.nanoTime() - start;
             requireValid(proofVerify(active, chal, GAMMA, proof), "tag-proof-" + axis, n, s, GAMMA, trial);
         }
@@ -278,8 +334,9 @@ public final class TWIAExperiments {
 
     private void timeAudit(String study, List<Integer> active, TreeMap<Integer, Element> chal,
                            int gamma, int trial, long[] nanos) throws IOException, ClassNotFoundException {
+        ProofInputs inputs = prepareProofInputs(active, chal);
         long start = System.nanoTime();
-        Proof proof = proofGen(active, chal, gamma);
+        Proof proof = proofGen(inputs, gamma);
         long beforeVerify = System.nanoTime();
         boolean valid = proofVerify(active, chal, gamma, proof);
         long end = System.nanoTime();
@@ -352,19 +409,19 @@ public final class TWIAExperiments {
     private int maxBlocks() { return smoke ? 4 : 1000; }
 
     private static void validateData(Path dir, int n, int s) throws IOException {
-        long minBytes = (s + 1L) * BLOCK_BYTES;
+        long minBytes = (long) s * BLOCK_BYTES;
         for (int i = 1; i <= n; i++) {
             Path file = dir.resolve(fileName(i));
             if (!Files.isRegularFile(file) || Files.size(file) < minBytes) {
                 throw new IOException("Expected " + file + " with at least " + minBytes
-                        + " bytes (original block offset j*4096).");
+                        + " bytes for " + s + " blocks of " + BLOCK_BYTES + " bytes.");
             }
         }
     }
 
     private static void writeSmokeData(Path dir) throws IOException {
         Random seeded = new Random(1);
-        byte[] bytes = new byte[5 * BLOCK_BYTES];
+        byte[] bytes = new byte[4 * BLOCK_BYTES];
         for (int i = 1; i <= 4; i++) {
             seeded.nextBytes(bytes);
             Files.write(dir.resolve(fileName(i)), bytes);
@@ -384,6 +441,8 @@ public final class TWIAExperiments {
                     + " [data-dir=%s] [repeats=%d]%n", DEFAULT_DATA_DIR, DEFAULT_REPEATS);
             System.out.println("       TWIAExperiments (defaults to all)");
             System.out.println("       TWIAExperiments smoke");
+            System.out.println("Pairing parameters: type-a.properties, src/type-a.properties,"
+                    + " or -Dtwia.pairing.params=<path>.");
             return;
         }
         String mode = args.length == 0 ? "all" : args[0];

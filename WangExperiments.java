@@ -3,17 +3,20 @@ import it.unisa.dia.gas.jpbc.Field;
 import it.unisa.dia.gas.jpbc.Pairing;
 import it.unisa.dia.gas.jpbc.PairingParameters;
 import it.unisa.dia.gas.plaf.jpbc.pairing.PairingFactory;
-import it.unisa.dia.gas.plaf.jpbc.pairing.a.TypeACurveGenerator;
+import it.unisa.dia.gas.plaf.jpbc.pairing.a.TypeAPairing;
 
 import java.io.File;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.RandomAccessFile;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
@@ -29,11 +32,15 @@ import java.util.TreeSet;
 import java.util.stream.Stream;
 
 public final class WangExperiments {
-    private static final int BLOCK_BYTES = 4096;
+    private static final int BLOCK_BYTES = 19;
+    private static final String PAIRING_PARAMS_FILE = "type-a.properties";
     private static final int DEFAULT_REPEATS = 20;
     private static final String DEFAULT_DATA_DIR = File.separatorChar == '\\'
             ? "F:\\javaproject\\project1\\untitled\\file" : "file";
     private static final byte[] ID = "WangHaiJu".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] IDENTITY_DOMAIN = "Wang/identity".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] FILE_LABEL_DOMAIN = "Wang/file-label".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] WINDOW_LABEL_DOMAIN = "Wang/window-label".getBytes(StandardCharsets.US_ASCII);
     private static final DateTimeFormatter WINDOW_FORMAT =
             DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
 
@@ -42,21 +49,35 @@ public final class WangExperiments {
     private final int repeats;
     private final boolean smoke;
     private final Pairing pairing;
+    private final MessageDigest sha256;
     private final Field<?> zr, g1;
     private final Element g, u, y, rPublic, signingKey;
     private final Random random = new Random();
     private String window;
 
-    private WangExperiments(Path dataDir, Path tagDir, int repeats, boolean smoke) {
+    private WangExperiments(Path dataDir, Path tagDir, int repeats, boolean smoke)
+            throws NoSuchAlgorithmException {
         this.dataDir = dataDir;
         this.tagDir = tagDir;
         this.repeats = repeats;
         this.smoke = smoke;
-        PairingParameters parameters = new TypeACurveGenerator(160, 160).generate();
-        PairingFactory.getInstance().setUsePBCWhenPossible(true);
-        pairing = PairingFactory.getPairing(parameters);
+        sha256 = MessageDigest.getInstance("SHA-256");
+        String parametersPath = pairingParametersPath();
+        PairingParameters parameters = PairingFactory.getPairingParameters(parametersPath);
+        pairing = new TypeAPairing(parameters);
         zr = pairing.getZr();
         g1 = pairing.getG1();
+        BigInteger subgroupOrder = zr.getOrder();
+        int subgroupBits = subgroupOrder.bitLength();
+        if (subgroupBits <= Byte.SIZE * BLOCK_BYTES) {
+            throw new IllegalArgumentException("The subgroup order is too small for "
+                    + BLOCK_BYTES + "-byte data blocks.");
+        }
+        System.out.printf(Locale.ROOT,
+                "pairing=TypeA backend=java subgroup_order=%s subgroup_bits=%d"
+                        + " base_field_bits=%d params=%s block_bytes=%d%n",
+                subgroupOrder, subgroupBits, parameters.getBigInteger("q").bitLength(),
+                parametersPath, BLOCK_BYTES);
 
         g = g1.newRandomElement().getImmutable();
         u = g1.newRandomElement().getImmutable();
@@ -65,6 +86,14 @@ public final class WangExperiments {
         Element r = nonzeroScalar();
         rPublic = g.powZn(r).getImmutable();
         signingKey = r.add(x.mul(identityHash())).getImmutable();
+    }
+
+    private static String pairingParametersPath() {
+        String configuredPath = System.getProperty("twia.pairing.params");
+        if (configuredPath != null) return configuredPath;
+        if (Files.isRegularFile(Paths.get(PAIRING_PARAMS_FILE))) return PAIRING_PARAMS_FILE;
+        Path sourcePath = Paths.get("src", PAIRING_PARAMS_FILE);
+        return Files.isRegularFile(sourcePath) ? sourcePath.toString() : PAIRING_PARAMS_FILE;
     }
 
     private Element nonzeroScalar() {
@@ -77,12 +106,21 @@ public final class WangExperiments {
         byte[] keyBytes = rPublic.toBytes();
         byte[] input = Arrays.copyOf(ID, ID.length + keyBytes.length);
         System.arraycopy(keyBytes, 0, input, ID.length, keyBytes.length);
-        return zr.newElement().setFromHash(input, 0, input.length).getImmutable();
+        byte[] digest = digest(IDENTITY_DOMAIN, input);
+        BigInteger nonzeroRange = zr.getOrder().subtract(BigInteger.ONE);
+        BigInteger scalar = new BigInteger(1, digest).mod(nonzeroRange).add(BigInteger.ONE);
+        return zr.newElement(scalar).getImmutable();
     }
 
-    private Element hashToGroup(String label) {
-        byte[] input = label.getBytes(StandardCharsets.UTF_8);
-        return g1.newElement().setFromHash(input, 0, input.length).getImmutable();
+    private byte[] digest(byte[] domain, byte[] input) {
+        sha256.update(domain);
+        sha256.update((byte) 0);
+        return sha256.digest(input);
+    }
+
+    private Element hashToGroup(byte[] domain, String label) {
+        byte[] digest = digest(domain, label.getBytes(StandardCharsets.UTF_8));
+        return g1.newElement().setFromHash(digest, 0, digest.length).getImmutable();
     }
 
     private static String fileName(int i) {
@@ -99,9 +137,9 @@ public final class WangExperiments {
 
     private Element readBlock(RandomAccessFile input, int j) throws IOException {
         byte[] bytes = new byte[BLOCK_BYTES];
-        input.seek((long) j * BLOCK_BYTES);
+        input.seek((j - 1L) * BLOCK_BYTES);
         input.readFully(bytes);
-        return zr.newElementFromBytes(bytes).getImmutable();
+        return zr.newElement(new BigInteger(1, bytes)).getImmutable();
     }
 
     private static void writeTags(Path path, TreeMap<Integer, byte[]> tags) throws IOException {
@@ -118,42 +156,45 @@ public final class WangExperiments {
         }
     }
 
-    private long tagGen(int n, int s, Set<Integer> snapshots) throws IOException {
+    private void tagGen(int n, int s, Set<Integer> snapshots) throws IOException {
         window = LocalDateTime.now().format(WINDOW_FORMAT);
-        long auxiliaryNanos = 0;
-        Element[] inverseProducts = new Element[s + 1];
-        for (int j = 1; j <= s; j++) inverseProducts[j] = g1.newOneElement();
-
         for (int i = 1; i <= n; i++) {
             String name = fileName(i);
             TreeMap<Integer, byte[]> tags = new TreeMap<>();
             try (RandomAccessFile input = new RandomAccessFile(dataDir.resolve(name).toFile(), "r")) {
                 for (int j = 1; j <= s; j++) {
                     Element m = readBlock(input, j);
-                    Element h = hashToGroup(window + name + j);
-                    long start = System.nanoTime();
-                    inverseProducts[j] = inverseProducts[j].mul(h.invert().getImmutable());
-                    auxiliaryNanos += System.nanoTime() - start;
+                    Element h = hashToGroup(FILE_LABEL_DOMAIN, window + name + j);
                     Element sigma = h.mul(u.powZn(m)).powZn(signingKey);
                     tags.put(j, sigma.toBytes());
                 }
             }
             writeTags(tagPath(i), tags);
+        }
 
+        writeAuxiliaryTags(n, s, snapshots);
+    }
+
+    private void writeAuxiliaryTags(int n, int s, Set<Integer> snapshots) throws IOException {
+        Element[] inverseProducts = new Element[s + 1];
+        for (int j = 1; j <= s; j++) inverseProducts[j] = g1.newOneElement();
+
+        for (int i = 1; i <= n; i++) {
+            String name = fileName(i);
+            for (int j = 1; j <= s; j++) {
+                Element h = hashToGroup(FILE_LABEL_DOMAIN, window + name + j);
+                inverseProducts[j] = inverseProducts[j].mul(h.invert());
+            }
             if (snapshots.contains(i)) {
                 TreeMap<Integer, byte[]> auxiliary = new TreeMap<>();
                 for (int j = 1; j <= s; j++) {
-                    String label = window + j;
-                    long start = System.nanoTime();
-                    Element h = hashToGroup(label);
-                    Element omega = inverseProducts[j].duplicate().mul(h).powZn(signingKey).getImmutable();
-                    auxiliaryNanos += System.nanoTime() - start;
+                    Element h = hashToGroup(WINDOW_LABEL_DOMAIN, window + j);
+                    Element omega = inverseProducts[j].duplicate().mul(h).powZn(signingKey);
                     auxiliary.put(j, omega.toBytes());
                 }
                 writeTags(auxPath(i), auxiliary);
             }
         }
-        return auxiliaryNanos;
     }
 
     private TreeMap<Integer, Element> challenge(int s, int c) {
@@ -174,40 +215,72 @@ public final class WangExperiments {
         }
     }
 
-    private Proof proofGen(int n, TreeMap<Integer, Element> challenge)
+    private static final class ProofInputs {
+        private final Element[][] blocks, tags;
+        private final Element[] coefficients, auxiliaryTags;
+
+        private ProofInputs(Element[][] blocks, Element[][] tags, Element[] coefficients,
+                            Element[] auxiliaryTags) {
+            this.blocks = blocks;
+            this.tags = tags;
+            this.coefficients = coefficients;
+            this.auxiliaryTags = auxiliaryTags;
+        }
+    }
+
+    private Element[] readChallengedTags(Path path, int[] positions)
             throws IOException, ClassNotFoundException {
+        TreeMap<Integer, byte[]> serializedTags = readTags(path);
+        Element[] tags = new Element[positions.length];
+        for (int l = 0; l < positions.length; l++) {
+            int j = positions[l];
+            byte[] encoded = serializedTags.get(j);
+            if (encoded == null) throw new IOException("Missing tag in " + path + " for block " + j);
+            tags[l] = g1.newElementFromBytes(encoded).getImmutable();
+        }
+        return tags;
+    }
+
+    private ProofInputs prepareProofInputs(int n, TreeMap<Integer, Element> challenge)
+            throws IOException, ClassNotFoundException {
+        int[] positions = challenge.keySet().stream().mapToInt(Integer::intValue).toArray();
+        Element[] coefficients = challenge.values().toArray(new Element[positions.length]);
+        Element[][] blocks = new Element[n][positions.length];
+        Element[][] tags = new Element[n][];
+        for (int i = 1; i <= n; i++) {
+            tags[i - 1] = readChallengedTags(tagPath(i), positions);
+            try (RandomAccessFile input = new RandomAccessFile(dataDir.resolve(fileName(i)).toFile(), "r")) {
+                for (int l = 0; l < positions.length; l++) {
+                    blocks[i - 1][l] = readBlock(input, positions[l]);
+                }
+            }
+        }
+        Element[] auxiliaryTags = readChallengedTags(auxPath(n), positions);
+        return new ProofInputs(blocks, tags, coefficients, auxiliaryTags);
+    }
+
+    private Proof proofGen(ProofInputs inputs) {
+        int challengedBlocks = inputs.coefficients.length;
         Element mu = zr.newZeroElement().getImmutable();
-        TreeMap<Integer, Element> byPosition = new TreeMap<>();
-        for (int j : challenge.keySet()) {
-            byPosition.put(j, g1.newOneElement().getImmutable());
+        Element[] byPosition = new Element[challengedBlocks];
+        for (int l = 0; l < challengedBlocks; l++) {
+            byPosition[l] = g1.newOneElement().getImmutable();
         }
 
-        for (int i = 1; i <= n; i++) {
-            TreeMap<Integer, byte[]> tags = readTags(tagPath(i));
+        for (int p = 0; p < inputs.blocks.length; p++) {
             Element fileSum = zr.newZeroElement().getImmutable();
-            try (RandomAccessFile input = new RandomAccessFile(dataDir.resolve(fileName(i)).toFile(), "r")) {
-                for (Map.Entry<Integer, Element> entry : challenge.entrySet()) {
-                    int j = entry.getKey();
-                    byte[] encoded = tags.get(j);
-                    if (encoded == null) throw new IOException("Missing tag: file " + i + ", block " + j);
-                    Element sigma = g1.newElementFromBytes(encoded).getImmutable();
-                    byPosition.put(j, byPosition.get(j).mul(sigma).getImmutable());
-                    Element block = readBlock(input, j);
-                    Element weightedBlock = block.mul(entry.getValue());
-                    fileSum = fileSum.add(weightedBlock).getImmutable();
-                }
+            for (int l = 0; l < challengedBlocks; l++) {
+                byPosition[l] = byPosition[l].mul(inputs.tags[p][l]).getImmutable();
+                Element weightedBlock = inputs.blocks[p][l].mul(inputs.coefficients[l]);
+                fileSum = fileSum.add(weightedBlock).getImmutable();
             }
             mu = mu.add(fileSum).getImmutable();
         }
 
         Element tag = g1.newOneElement().getImmutable();
-        TreeMap<Integer, byte[]> auxiliary = readTags(auxPath(n));
-        for (Map.Entry<Integer, Element> entry : challenge.entrySet()) {
-            int j = entry.getKey();
-            byte[] encoded = auxiliary.get(j);
-            if (encoded == null) throw new IOException("Missing auxiliary tag: n=" + n + ", block " + j);
-            Element omega = g1.newElementFromBytes(encoded).getImmutable();
-            Element term = byPosition.get(j).mul(omega).powZn(entry.getValue()).getImmutable();
+        for (int l = 0; l < challengedBlocks; l++) {
+            Element term = byPosition[l].mul(inputs.auxiliaryTags[l])
+                    .powZn(inputs.coefficients[l]).getImmutable();
             tag = tag.mul(term).getImmutable();
         }
         return new Proof(tag, mu);
@@ -217,7 +290,7 @@ public final class WangExperiments {
         Element left = pairing.pairing(proof.tag, g);
         Element rhs = g1.newOneElement().getImmutable();
         for (Map.Entry<Integer, Element> entry : challenge.entrySet()) {
-            Element term = hashToGroup(window + entry.getKey()).powZn(entry.getValue());
+            Element term = hashToGroup(WINDOW_LABEL_DOMAIN, window + entry.getKey()).powZn(entry.getValue());
             rhs = rhs.mul(term).getImmutable();
         }
         rhs = rhs.mul(u.powZn(proof.data)).getImmutable();
@@ -237,21 +310,22 @@ public final class WangExperiments {
     }
 
     private void tagProofPoint(String axis, int n, int s) throws Exception {
-        long tagNanos = 0, auxNanos = 0, proofNanos = 0;
+        long tagNanos = 0, proofNanos = 0;
         Set<Integer> snapshot = Collections.singleton(n);
         for (int trial = 1; trial <= repeats; trial++) {
             long start = System.nanoTime();
-            auxNanos += tagGen(n, s, snapshot);
+            tagGen(n, s, snapshot);
             tagNanos += System.nanoTime() - start;
             TreeMap<Integer, Element> chal = challenge(s, s);
+            ProofInputs inputs = prepareProofInputs(n, chal);
             start = System.nanoTime();
-            Proof proof = proofGen(n, chal);
+            Proof proof = proofGen(inputs);
             proofNanos += System.nanoTime() - start;
             requireValid(proofVerify(chal, proof), "tag-proof-" + axis, n, s, trial);
         }
         System.out.printf(Locale.ROOT,
-                "[tag-proof-%s] n=%d s=%d c=%d taggen_ms=%.3f auxiliary_ms=%.3f proofgen_ms=%.3f ok=%d/%d%n",
-                axis, n, s, s, meanMs(tagNanos), meanMs(auxNanos), meanMs(proofNanos), repeats, repeats);
+                "[tag-proof-%s] n=%d s=%d c=%d taggen_ms=%.3f proofgen_ms=%.3f ok=%d/%d%n",
+                axis, n, s, s, meanMs(tagNanos), meanMs(proofNanos), repeats, repeats);
     }
 
     private void runTagProof() throws Exception {
@@ -263,7 +337,8 @@ public final class WangExperiments {
         long verifyNanos = 0;
         for (int trial = 1; trial <= repeats; trial++) {
             TreeMap<Integer, Element> chal = challenge(s, c);
-            Proof proof = proofGen(n, chal);
+            ProofInputs inputs = prepareProofInputs(n, chal);
+            Proof proof = proofGen(inputs);
             long start = System.nanoTime();
             boolean ok = proofVerify(chal, proof);
             verifyNanos += System.nanoTime() - start;
@@ -290,19 +365,19 @@ public final class WangExperiments {
     private int maxBlocks() { return smoke ? 4 : 1000; }
 
     private static void validateData(Path dir, int n, int s) throws IOException {
-        long minBytes = (s + 1L) * BLOCK_BYTES;
+        long minBytes = (long) s * BLOCK_BYTES;
         for (int i = 1; i <= n; i++) {
             Path file = dir.resolve(fileName(i));
             if (!Files.isRegularFile(file) || Files.size(file) < minBytes) {
                 throw new IOException("Expected " + file + " with at least " + minBytes
-                        + " bytes (original block offset j*4096).");
+                        + " bytes for " + s + " blocks of " + BLOCK_BYTES + " bytes.");
             }
         }
     }
 
     private static void writeSmokeData(Path dir) throws IOException {
         Random seeded = new Random(1);
-        byte[] bytes = new byte[5 * BLOCK_BYTES];
+        byte[] bytes = new byte[4 * BLOCK_BYTES];
         for (int i = 1; i <= 4; i++) {
             seeded.nextBytes(bytes);
             Files.write(dir.resolve(fileName(i)), bytes);
@@ -322,6 +397,8 @@ public final class WangExperiments {
                     + " [data-dir=%s] [repeats=%d]%n", DEFAULT_DATA_DIR, DEFAULT_REPEATS);
             System.out.println("       WangExperiments (defaults to all)");
             System.out.println("       WangExperiments smoke");
+            System.out.println("Pairing parameters: type-a.properties, src/type-a.properties,"
+                    + " or -Dtwia.pairing.params=<path>.");
             return;
         }
         String mode = args.length == 0 ? "all" : args[0];
