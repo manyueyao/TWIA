@@ -6,7 +6,7 @@ This repository contains the Java benchmarks for *TWIA: Temporal-Window Auditing
 | --- | --- |
 | [TWIAExperiments.java](TWIAExperiments.java) | TWIA tag generation, proof generation, verification, auditing after deletion, and group-count sensitivity. |
 | [WangExperiments.java](WangExperiments.java) | Tag generation, proof generation, and verification for the Wang baseline. |
-| [type-a.properties](type-a.properties) | Shared Type A pairing parameters with a 512-bit base field and a 160-bit prime-order subgroup. |
+| [type-a.properties](type-a.properties) | Shared Type A pairing parameters with a 160-bit prime-order subgroup. |
 
 ## Build and run
 
